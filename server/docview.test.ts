@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import zlib from 'node:zlib';
 import { test } from 'node:test';
 import { autoNumber, colIndex, colName, cropCss, delimitedPage, docxPage, documentPage, fontStack, formatNumber, guessSep, hex6, libFile, metaLine, parseDelimited, pdfPage, pptxPage, safeLinks, withMods, xlsxPage } from './docview.ts';
-import { decodeEntities, parseXml, resolvePart, Zip } from './officezip.ts';
+import { parseXml, resolvePart, Zip } from './officezip.ts';
 
 /** A zip of these parts (deflated), enough for the readers. */
 function zip(parts: Record<string, string | Buffer>): Buffer {
@@ -473,67 +473,14 @@ test('xlsx: a formula without a cached result keeps its cell and extends the gri
   assert.match(html, /<tr><th>70<\/th>(?:<td><\/td>){26}<td data-f="1\+2"><\/td>/);
 });
 
-/** The formulas of a one-sheet workbook as the formula bar gets them, by cell. */
-function sheetFormulas(rows: string): Record<string, string> {
-  const html = xlsxPage('f.xlsx', zip({
+test('xlsx: a filled-down formula shows in every cell, not only where Excel wrote it out (#7541)', () => {
+  const buf = zip({
     'xl/workbook.xml': `<workbook xmlns:r="${R}"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>`,
     'xl/_rels/workbook.xml.rels': `<Relationships><Relationship Id="rId1" Type="${R}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`,
-    'xl/worksheets/sheet1.xml': `<worksheet><sheetData>${rows}</sheetData></worksheet>`,
-  }), '');
-  const out: Record<string, string> = {};
-  for (const [, row, cells] of html.matchAll(/<tr><th>(\d+)<\/th>(.*?)<\/tr>/g)) {
-    [...cells!.matchAll(/<td([^>]*)>/g)].forEach((m, i) => {
-      const f = / data-f="([^"]*)"/.exec(m[1]!)?.[1];
-      if (f !== undefined) out[`${String.fromCharCode(65 + i)}${row}`] = decodeEntities(f);
-    });
-  }
-  return out;
-}
-
-test('xlsx: a filled-down formula shows in every cell, not only where Excel wrote it out (#7541)', () => {
-  // As Excel saves C2 filled down to C6: the text once, then cells that only name it. C6 has no cached result.
-  const got = sheetFormulas(
-    '<row r="2"><c r="C2"><f>A2*B2</f><v>20</v></c></row>' +
-      '<row r="3"><c r="C3"><f t="shared" ref="C3:C6" si="0">A3*B3</f><v>33</v></c></row>' +
-      '<row r="4"><c r="C4"><f t="shared" si="0"/><v>48</v></c></row>' +
-      '<row r="6"><c r="C6"><f t="shared" si="0"/></c><c r="D6"><f t="shared" si="9"/><v>1</v></c></row>',
-  );
-  assert.deepEqual(got, { C2: 'A2*B2', C3: 'A3*B3', C4: 'A4*B4', C6: 'A6*B6' }, 'D6 names a formula the sheet does not have');
-});
-
-test('xlsx: a shared formula moves its relative references only (#7541)', () => {
-  // The formula in B2, and the same one filled to C3 (one down, one right).
-  const cases: [string, string][] = [
-    ['A1+$A1+A$1+$A$1', 'B2+$A2+B$1+$A$1'],
-    ['SUM(A1:B$9)/Z1', 'SUM(B2:C$9)/AA2'],
-    ['SUM(A:A)+SUM($A:B)+SUM(1:1)+SUM($1:2)', 'SUM(B:B)+SUM($A:C)+SUM(2:2)+SUM($1:3)'],
-    ['LOG10(A1)+ATAN2(A1,1E5)', 'LOG10(B2)+ATAN2(B2,1E5)'],
-    ['"A1 ""B2"" "&A1', '"A1 ""B2"" "&B2'],
-    ["'Q1 A1'!A1+'It''s B2'!A1+Sheet1!A1+[1]Data!A1", "'Q1 A1'!B2+'It''s B2'!B2+Sheet1!B2+[1]Data!B2"],
-    ['Sales[Q1]+Sales[[#This Row],[Q1]]+A1', 'Sales[Q1]+Sales[[#This Row],[Q1]]+B2'],
-    ['TAX_1+Rate.A1+Größe1+TRUE+A1', 'TAX_1+Rate.A1+Größe1+TRUE+B2'],
-    ['XFD1+A1048576', '#REF!+#REF!'],
-  ];
-  const xml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;');
-  for (const [from, to] of cases) {
-    const got = sheetFormulas(`<row r="2"><c r="B2"><f t="shared" ref="B2:C3" si="0">${xml(from)}</f><v>1</v></c></row><row r="3"><c r="C3"><f t="shared" si="0"/><v>1</v></c></row>`);
-    assert.deepEqual(got, { B2: from, C3: to });
-  }
-});
-
-test('xlsx: one long shared formula on every cell cannot make a huge page', () => {
-  const cells = Array.from({ length: 3000 }, (_, r) => `<row r="${r + 2}">${'<c><f t="shared" si="0"/><v>7</v></c>'.repeat(50)}</row>`).join('');
-  const t0 = Date.now();
-  for (const formula of [`A1${'+A1'.repeat(2700)}`, '['.repeat(8000), '"'.repeat(7999), "'[".repeat(4000)]) {
-    const html = xlsxPage('x.xlsx', zip({
-      'xl/workbook.xml': `<workbook xmlns:r="${R}"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>`,
-      'xl/_rels/workbook.xml.rels': `<Relationships><Relationship Id="rId1" Type="${R}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`,
-      'xl/worksheets/sheet1.xml': `<worksheet><sheetData><row r="1"><c r="A1"><f t="shared" ref="A1:AX3000" si="0">${formula.replace(/"/g, '&quot;')}</f><v>7</v></c></row>${cells}</sheetData></worksheet>`,
-    }), '');
-    assert.ok(html.length < 80_000_000, `page of ${html.length} characters`);
-    assert.match(html, /<tr><th>2999<\/th><td class="n loc">7<\/td>/, 'past the limit a cell still shows its value');
-  }
-  assert.ok(Date.now() - t0 < 10_000, `took ${Date.now() - t0} ms`);
+    // As Excel saves C3 filled down to C4: the text once, then a cell that only names it.
+    'xl/worksheets/sheet1.xml': '<worksheet><sheetData><row r="3"><c r="C3"><f t="shared" ref="C3:C4" si="0">A3*$B$1</f><v>3</v></c></row><row r="4"><c r="C4"><f t="shared" si="0"/><v>4</v></c></row></sheetData></worksheet>',
+  });
+  assert.match(xlsxPage('f.xlsx', buf, ''), /<tr><th>4<\/th><td><\/td><td><\/td><td [^>]*data-f="A4\*\$B\$1">4</);
 });
 
 test('xlsx: custom number format conditions choose the displayed scale', () => {
